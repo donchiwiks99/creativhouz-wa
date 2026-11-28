@@ -14,6 +14,24 @@ let sock = null;
 let latestQr = null;
 let connectionStatus = "DISCONNECTED";
 
+const lidToPn = new Map();
+const jidToName = new Map();
+
+function saveContacts(contacts = []) {
+    for (const c of contacts) {
+        if (!c) continue;
+        const id = c.id || "";
+        const lid = c.lid || "";
+        const pn = c.phoneNumber || (id.endsWith('@s.whatsapp.net') ? id : "");
+        const bestName = (c.notify || c.verifiedName || c.name || "").trim();
+
+        if (lid && pn) lidToPn.set(lid, pn);
+        if (id && bestName) jidToName.set(id, bestName);
+        if (lid && bestName) jidToName.set(lid, bestName);
+        if (pn && bestName) jidToName.set(pn, bestName);
+    }
+}
+
 function extractMessageText(msg) {
     const m = msg.message || {};
     return (
@@ -27,6 +45,24 @@ function extractMessageText(msg) {
         m.listResponseMessage?.title ||
         ""
     );
+}
+
+async function resolveFromJid(rawFrom, altJid) {
+    if (!rawFrom.endsWith('@lid')) return rawFrom;
+    if (altJid && altJid.endsWith('@s.whatsapp.net')) {
+        lidToPn.set(rawFrom, altJid);
+        return altJid;
+    }
+    if (lidToPn.has(rawFrom)) return lidToPn.get(rawFrom);
+    try {
+        const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(rawFrom);
+        if (pn) {
+            const norm = pn.includes('@') ? pn : `${pn}@s.whatsapp.net`;
+            lidToPn.set(rawFrom, norm);
+            return norm;
+        }
+    } catch (_) {}
+    return rawFrom;
 }
 
 async function connectToWhatsApp() {
@@ -62,6 +98,12 @@ async function connectToWhatsApp() {
 
     sock.ev.on('creds.update', saveCreds);
 
+    sock.ev.on('contacts.upsert', saveContacts);
+    sock.ev.on('contacts.update', saveContacts);
+    sock.ev.on('messaging-history.set', ({ contacts }) => {
+        if (Array.isArray(contacts)) saveContacts(contacts);
+    });
+
     sock.ev.on('messages.upsert', async (m) => {
         if (m.type !== 'notify') return;
         for (const msg of m.messages) {
@@ -73,9 +115,17 @@ async function connectToWhatsApp() {
             if (!text) continue;
 
             const altJid = msg.key?.remoteJidAlt || "";
-            const from = (rawFrom.endsWith('@lid') && altJid.endsWith('@s.whatsapp.net')) ? altJid : rawFrom;
+            const from = await resolveFromJid(rawFrom, altJid);
             const fromMe = Boolean(msg.key?.fromMe);
-            const pushName = fromMe ? "" : (msg.pushName || "");
+
+            let pushName = fromMe ? "" : (msg.pushName || "").trim();
+            if (!fromMe && pushName) {
+                jidToName.set(from, pushName);
+                jidToName.set(rawFrom, pushName);
+            }
+            if (!pushName) {
+                pushName = jidToName.get(from) || jidToName.get(rawFrom) || "";
+            }
 
             try {
                 await fetch(WEBHOOK_URL, {
