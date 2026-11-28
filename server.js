@@ -16,6 +16,17 @@ let connectionStatus = "DISCONNECTED";
 
 const lidToPn = new Map();
 const jidToName = new Map();
+const sentMessageStore = new Map();
+
+function rememberSentMessage(sent) {
+    const id = sent?.key?.id;
+    if (!id) return;
+    sentMessageStore.set(id, sent);
+    if (sentMessageStore.size > 500) {
+        const oldestKey = sentMessageStore.keys().next().value;
+        sentMessageStore.delete(oldestKey);
+    }
+}
 
 function saveContacts(contacts = []) {
     for (const c of contacts) {
@@ -65,7 +76,13 @@ async function connectToWhatsApp() {
         version,
         logger: pino({ level: 'silent' }),
         auth: state,
-        printQRInTerminal: false
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        getMessage: async (key) => {
+            const stored = key?.id ? sentMessageStore.get(key.id) : null;
+            return stored?.message || undefined;
+        }
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -193,6 +210,7 @@ app.post('/api/sendText', async (req, res) => {
     try {
         const jid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
         const sent = await sock.sendMessage(jid, { text });
+        rememberSentMessage(sent);
         return res.json({ status: "success", message_payload: sent });
     } catch (e) {
         return res.status(500).json({ error: e.message });
