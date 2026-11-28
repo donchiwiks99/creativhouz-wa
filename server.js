@@ -16,10 +16,13 @@ let connectionStatus = "DISCONNECTED";
 
 const lidToPn = new Map();
 const jidToName = new Map();
+const recentRawKeys = [];
+const sampleContacts = [];
 
 function saveContacts(contacts = []) {
     for (const c of contacts) {
         if (!c) continue;
+        if (sampleContacts.length < 15) sampleContacts.push(c);
         const id = c.id || "";
         const lid = c.lid || "";
         const pn = c.phoneNumber || (id.endsWith('@s.whatsapp.net') ? id : "");
@@ -111,6 +114,14 @@ async function connectToWhatsApp() {
             const rawFrom = msg.key?.remoteJid || "";
             if (!rawFrom || rawFrom === 'status@broadcast' || rawFrom.includes('@newsletter')) continue;
 
+            recentRawKeys.unshift({
+                time: new Date().toISOString(),
+                key: msg.key,
+                pushName: msg.pushName || "",
+                participant: msg.participant || ""
+            });
+            if (recentRawKeys.length > 10) recentRawKeys.pop();
+
             const text = extractMessageText(msg).trim();
             if (!text) continue;
 
@@ -148,6 +159,19 @@ async function connectToWhatsApp() {
         }
     });
 }
+
+app.get('/debug', (req, res) => {
+    if (req.headers['x-api-key'] !== API_KEY) return res.status(401).json({ error: "Unauthorized" });
+    res.json({
+        status: connectionStatus,
+        lidToPnCount: lidToPn.size,
+        jidToNameCount: jidToName.size,
+        hasLidMapping: Boolean(sock?.signalRepository?.lidMapping),
+        lidMappingMethods: sock?.signalRepository?.lidMapping ? Object.getOwnPropertyNames(Object.getPrototypeOf(sock.signalRepository.lidMapping)) : [],
+        recentRawKeys,
+        sampleContacts
+    });
+});
 
 app.get('/', (req, res) => {
     res.send(`<!DOCTYPE html>
