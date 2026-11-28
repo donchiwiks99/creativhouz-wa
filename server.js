@@ -8,11 +8,26 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = "CH_waha_secret_token_9981";
-const WEBHOOK_URL = "https://creativhouz.com/whatsapp_webhook.php";
+const WEBHOOK_URL = "https://www.creativhouz.com/whatsapp_webhook.php";
 
 let sock = null;
 let latestQr = null;
 let connectionStatus = "DISCONNECTED";
+
+function extractMessageText(msg) {
+    const m = msg.message || {};
+    return (
+        m.conversation ||
+        m.extendedTextMessage?.text ||
+        m.imageMessage?.caption ||
+        m.videoMessage?.caption ||
+        m.documentMessage?.caption ||
+        m.documentWithCaptionMessage?.message?.documentMessage?.caption ||
+        m.buttonsResponseMessage?.selectedDisplayText ||
+        m.listResponseMessage?.title ||
+        ""
+    );
+}
 
 async function connectToWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_session');
@@ -48,23 +63,38 @@ async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('messages.upsert', async (m) => {
-        if (m.type === 'notify') {
-            for (const msg of m.messages) {
-                if (!msg.key.fromMe && msg.message) {
-                    const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
-                    const from = msg.key.remoteJid;
-                    try {
-                        await fetch(WEBHOOK_URL, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                event: 'message',
-                                payload: { from, body: text, timestamp: msg.messageTimestamp }
-                            })
-                        });
-                    } catch (err) {}
-                }
-            }
+        if (m.type !== 'notify') return;
+        for (const msg of m.messages) {
+            if (!msg.message) continue;
+            const rawFrom = msg.key?.remoteJid || "";
+            if (!rawFrom || rawFrom === 'status@broadcast' || rawFrom.includes('@newsletter')) continue;
+
+            const text = extractMessageText(msg).trim();
+            if (!text) continue;
+
+            const altJid = msg.key?.remoteJidAlt || "";
+            const from = (rawFrom.endsWith('@lid') && altJid.endsWith('@s.whatsapp.net')) ? altJid : rawFrom;
+            const fromMe = Boolean(msg.key?.fromMe);
+            const pushName = fromMe ? "" : (msg.pushName || "");
+
+            try {
+                await fetch(WEBHOOK_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        event: 'message',
+                        payload: {
+                            from,
+                            originalJid: rawFrom,
+                            id: msg.key?.id || "",
+                            fromMe,
+                            pushName,
+                            body: text,
+                            timestamp: msg.messageTimestamp
+                        }
+                    })
+                });
+            } catch (err) {}
         }
     });
 }
@@ -110,8 +140,8 @@ app.post('/api/sendText', async (req, res) => {
 
     try {
         const jid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
-        await sock.sendMessage(jid, { text });
-        return res.json({ status: "success" });
+        const sent = await sock.sendMessage(jid, { text });
+        return res.json({ status: "success", message_payload: sent });
     } catch (e) {
         return res.status(500).json({ error: e.message });
     }
