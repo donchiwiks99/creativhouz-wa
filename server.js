@@ -277,7 +277,15 @@ app.post('/api/sendText', async (req, res) => {
     if (connectionStatus !== 'CONNECTED' || !sock) return res.status(503).json({ error: "Not connected" });
 
     try {
-        const jid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
+        let jid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
+        if (!jid.endsWith('@g.us') && !jid.endsWith('@lid')) {
+            try {
+                const [info] = await sock.onWhatsApp(jid);
+                if (info?.exists) {
+                    jid = info.lid || info.jid || jid;
+                }
+            } catch (_) {}
+        }
         const sent = await sock.sendMessage(jid, { text });
         return res.json({ status: "success", message_payload: sent });
     } catch (e) {
