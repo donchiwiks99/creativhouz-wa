@@ -2,6 +2,8 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLat
 const pino = require('pino');
 const express = require('express');
 const QRCode = require('qrcode');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 app.use(express.json());
@@ -9,24 +11,86 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const API_KEY = "CH_waha_secret_token_9981";
 const WEBHOOK_URL = "https://www.creativhouz.com/whatsapp_webhook.php";
+const SESSION_DIR = path.join(__dirname, 'auth_session');
 
 let sock = null;
 let latestQr = null;
 let connectionStatus = "DISCONNECTED";
+let backupTimer = null;
 
 const lidToPn = new Map();
 const jidToName = new Map();
-const sentMessageStore = new Map();
 
-function rememberSentMessage(sent) {
-    const id = sent?.key?.id;
-    if (!id) return;
-    sentMessageStore.set(id, sent);
-    if (sentMessageStore.size > 500) {
-        const oldestKey = sentMessageStore.keys().next().value;
-        sentMessageStore.delete(oldestKey);
+async function restoreSessionFromCpanel() {
+    try {
+        if (fs.existsSync(path.join(SESSION_DIR, 'creds.json'))) {
+            return;
+        }
+        const res = await fetch(`${WEBHOOK_URL}?mode=session_load`, {
+            headers: { 'X-Api-Key': API_KEY }
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.status === 'ok' && data.files && data.files['creds.json']) {
+            fs.mkdirSync(SESSION_DIR, { recursive: true });
+            let count = 0;
+            for (const [name, content] of Object.entries(data.files)) {
+                const safe = path.basename(name);
+                if (safe && typeof content === 'string') {
+                    fs.writeFileSync(path.join(SESSION_DIR, safe), content, 'utf8');
+                    count++;
+                }
+            }
+            console.log(`Restored ${count} auth_session files from cPanel.`);
+        }
+    } catch (err) {
+        console.error('Session restore failed:', err.message);
     }
 }
+
+async function backupSessionToCpanel(clear = false) {
+    try {
+        if (clear) {
+            await fetch(`${WEBHOOK_URL}?mode=session_save`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY },
+                body: JSON.stringify({ clear: true })
+            });
+            return;
+        }
+        if (!fs.existsSync(path.join(SESSION_DIR, 'creds.json'))) return;
+        const files = {};
+        for (const name of fs.readdirSync(SESSION_DIR)) {
+            const full = path.join(SESSION_DIR, name);
+            if (fs.statSync(full).isFile()) {
+                files[name] = fs.readFileSync(full, 'utf8');
+            }
+        }
+        if (!files['creds.json']) return;
+        await fetch(`${WEBHOOK_URL}?mode=session_save`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY },
+            body: JSON.stringify({ files })
+        });
+    } catch (err) {
+        console.error('Session backup failed:', err.message);
+    }
+}
+
+function scheduleSessionBackup() {
+    if (backupTimer) clearTimeout(backupTimer);
+    backupTimer = setTimeout(() => {
+        if (connectionStatus === 'CONNECTED') {
+            backupSessionToCpanel(false);
+        }
+    }, 5000);
+}
+
+setInterval(() => {
+    if (connectionStatus === 'CONNECTED') {
+        backupSessionToCpanel(false);
+    }
+}, 120000);
 
 function saveContacts(contacts = []) {
     for (const c of contacts) {
@@ -69,20 +133,15 @@ async function resolveFromJid(rawFrom, altJid) {
 }
 
 async function connectToWhatsApp() {
-    const { state, saveCreds } = await useMultiFileAuthState('auth_session');
+    await restoreSessionFromCpanel();
+    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
     const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
         version,
         logger: pino({ level: 'silent' }),
         auth: state,
-        printQRInTerminal: false,
-        markOnlineOnConnect: false,
-        syncFullHistory: false,
-        getMessage: async (key) => {
-            const stored = key?.id ? sentMessageStore.get(key.id) : null;
-            return stored?.message || undefined;
-        }
+        printQRInTerminal: false
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -97,15 +156,25 @@ async function connectToWhatsApp() {
             const shouldReconnect = (lastDisconnect?.error)?.output?.statusCode !== DisconnectReason.loggedOut;
             connectionStatus = "DISCONNECTED";
             latestQr = null;
-            if (shouldReconnect) setTimeout(connectToWhatsApp, 5000);
+            if (!shouldReconnect) {
+                fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+                await backupSessionToCpanel(true);
+                setTimeout(connectToWhatsApp, 3000);
+            } else {
+                setTimeout(connectToWhatsApp, 5000);
+            }
         } else if (connection === 'open') {
             connectionStatus = "CONNECTED";
             latestQr = null;
             console.log("WhatsApp online.");
+            scheduleSessionBackup();
         }
     });
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+        await saveCreds();
+        scheduleSessionBackup();
+    });
 
     sock.ev.on('contacts.upsert', saveContacts);
     sock.ev.on('contacts.update', saveContacts);
@@ -210,7 +279,6 @@ app.post('/api/sendText', async (req, res) => {
     try {
         const jid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
         const sent = await sock.sendMessage(jid, { text });
-        rememberSentMessage(sent);
         return res.json({ status: "success", message_payload: sent });
     } catch (e) {
         return res.status(500).json({ error: e.message });
