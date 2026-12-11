@@ -1,22 +1,36 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    initAuthCreds,
+    BufferJSON,
+    proto
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
 const QRCode = require('qrcode');
-const fs = require('fs');
-const path = require('path');
+
+// Prevent transient WhatsApp/network blips from crashing Render with Exit status 1
+process.on('unhandledRejection', (err) => {
+    console.error('Unhandled rejection:', err?.message || err);
+});
+process.on('uncaughtException', (err) => {
+    console.error('Uncaught exception:', err?.message || err);
+});
 
 const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const API_KEY = "CH_waha_secret_token_9981";
-const WEBHOOK_URL = "https://www.creativhouz.com/whatsapp_webhook.php";
-const SESSION_DIR = path.join(__dirname, 'auth_session');
+const API_KEY = process.env.API_KEY || "CH_waha_secret_token_9981";
+const WEBHOOK_URL = process.env.WEBHOOK_URL || "https://www.creativhouz.com/whatsapp_webhook.php";
+const SUPABASE_URL = (process.env.SUPABASE_URL || "https://xpixryjarqcwsquldlxy.supabase.co").replace(/\/+$/, '');
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY || "";
 
 let sock = null;
 let latestQr = null;
 let connectionStatus = "DISCONNECTED";
-let backupTimer = null;
+let reconnectTimer = null;
 
 const lidToPn = new Map();
 const jidToName = new Map();
@@ -27,76 +41,114 @@ function recordDebugEvent(evt) {
     if (recentEvents.length > 10) recentEvents.pop();
 }
 
-async function restoreSessionFromCpanel() {
-    try {
-        if (fs.existsSync(path.join(SESSION_DIR, 'creds.json'))) {
-            return;
+// --- Real-time Supabase Auth State Adapter for Baileys ---
+function sbHeaders(extra = {}) {
+    return {
+        apikey: SUPABASE_SECRET_KEY,
+        Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+        'Content-Type': 'application/json',
+        ...extra
+    };
+}
+
+async function sbGetKeys(keys) {
+    if (!SUPABASE_SECRET_KEY || !keys.length) return {};
+    const out = {};
+    const chunkSize = 80;
+    for (let i = 0; i < keys.length; i += chunkSize) {
+        const chunk = keys.slice(i, i + chunkSize);
+        const inClause = chunk.map((k) => `"${k.replace(/"/g, '\\"')}"`).join(',');
+        const url = `${SUPABASE_URL}/rest/v1/wa_auth_state?key=in.(${encodeURIComponent(inClause)})&select=key,value`;
+        const res = await fetch(url, { headers: sbHeaders() });
+        if (!res.ok) continue;
+        const rows = await res.json();
+        for (const r of rows) {
+            out[r.key] = r.value;
         }
-        const res = await fetch(`${WEBHOOK_URL}?mode=session_load`, {
-            headers: { 'X-Api-Key': API_KEY }
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data?.status === 'ok' && data.files && data.files['creds.json']) {
-            fs.mkdirSync(SESSION_DIR, { recursive: true });
-            let count = 0;
-            for (const [name, content] of Object.entries(data.files)) {
-                const safe = path.basename(name);
-                if (safe && typeof content === 'string') {
-                    fs.writeFileSync(path.join(SESSION_DIR, safe), content, 'utf8');
-                    count++;
+    }
+    return out;
+}
+
+async function sbUpsertKeys(rows) {
+    if (!SUPABASE_SECRET_KEY || !rows.length) return;
+    const now = new Date().toISOString();
+    const payload = rows.map((r) => ({ key: r.key, value: r.value, updated_at: now }));
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/wa_auth_state?on_conflict=key`, {
+        method: 'POST',
+        headers: sbHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+        body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        console.error('Supabase auth upsert failed:', res.status, txt.slice(0, 200));
+    }
+}
+
+async function sbDeleteKeys(keys) {
+    if (!SUPABASE_SECRET_KEY || !keys.length) return;
+    const inClause = keys.map((k) => `"${k.replace(/"/g, '\\"')}"`).join(',');
+    const url = `${SUPABASE_URL}/rest/v1/wa_auth_state?key=in.(${encodeURIComponent(inClause)})`;
+    await fetch(url, { method: 'DELETE', headers: sbHeaders() }).catch(() => {});
+}
+
+async function clearSupabaseAuthState() {
+    if (!SUPABASE_SECRET_KEY) return;
+    await fetch(`${SUPABASE_URL}/rest/v1/wa_auth_state?key=neq.__none__`, {
+        method: 'DELETE',
+        headers: sbHeaders()
+    }).catch(() => {});
+}
+
+async function useSupabaseAuthState() {
+    const existing = await sbGetKeys(['creds']);
+    const creds = existing.creds
+        ? JSON.parse(existing.creds, BufferJSON.reviver)
+        : initAuthCreds();
+
+    return {
+        state: {
+            creds,
+            keys: {
+                get: async (type, ids) => {
+                    const dbKeys = ids.map((id) => `${type}-${id}`);
+                    const found = await sbGetKeys(dbKeys);
+                    const data = {};
+                    for (const id of ids) {
+                        const raw = found[`${type}-${id}`];
+                        if (raw) {
+                            let value = JSON.parse(raw, BufferJSON.reviver);
+                            if (type === 'app-state-sync-key' && value) {
+                                value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                            }
+                            data[id] = value;
+                        }
+                    }
+                    return data;
+                },
+                set: async (data) => {
+                    const toUpsert = [];
+                    const toDelete = [];
+                    for (const category in data) {
+                        for (const id in data[category]) {
+                            const value = data[category][id];
+                            const key = `${category}-${id}`;
+                            if (value) {
+                                toUpsert.push({ key, value: JSON.stringify(value, BufferJSON.replacer) });
+                            } else {
+                                toDelete.push(key);
+                            }
+                        }
+                    }
+                    if (toUpsert.length) await sbUpsertKeys(toUpsert);
+                    if (toDelete.length) await sbDeleteKeys(toDelete);
                 }
             }
-            console.log(`Restored ${count} auth_session files from cPanel.`);
+        },
+        saveCreds: async () => {
+            await sbUpsertKeys([{ key: 'creds', value: JSON.stringify(creds, BufferJSON.replacer) }]);
         }
-    } catch (err) {
-        console.error('Session restore failed:', err.message);
-    }
+    };
 }
-
-async function backupSessionToCpanel(clear = false) {
-    try {
-        if (clear) {
-            await fetch(`${WEBHOOK_URL}?mode=session_save`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY },
-                body: JSON.stringify({ clear: true })
-            });
-            return;
-        }
-        if (!fs.existsSync(path.join(SESSION_DIR, 'creds.json'))) return;
-        const files = {};
-        for (const name of fs.readdirSync(SESSION_DIR)) {
-            const full = path.join(SESSION_DIR, name);
-            if (fs.statSync(full).isFile()) {
-                files[name] = fs.readFileSync(full, 'utf8');
-            }
-        }
-        if (!files['creds.json']) return;
-        await fetch(`${WEBHOOK_URL}?mode=session_save`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Api-Key': API_KEY },
-            body: JSON.stringify({ files })
-        });
-    } catch (err) {
-        console.error('Session backup failed:', err.message);
-    }
-}
-
-function scheduleSessionBackup() {
-    if (backupTimer) clearTimeout(backupTimer);
-    backupTimer = setTimeout(() => {
-        if (connectionStatus === 'CONNECTED') {
-            backupSessionToCpanel(false);
-        }
-    }, 5000);
-}
-
-setInterval(() => {
-    if (connectionStatus === 'CONNECTED') {
-        backupSessionToCpanel(false);
-    }
-}, 120000);
 
 function saveContacts(contacts = []) {
     for (const c of contacts) {
@@ -152,16 +204,34 @@ async function resolveFromJid(rawFrom, altJid) {
     return rawFrom;
 }
 
+function scheduleReconnect(delayMs) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToWhatsApp().catch((err) => {
+            console.error('Reconnect error:', err?.message || err);
+            scheduleReconnect(10000);
+        });
+    }, delayMs);
+}
+
 async function connectToWhatsApp() {
-    await restoreSessionFromCpanel();
-    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+    if (!SUPABASE_SECRET_KEY) {
+        console.error('Missing SUPABASE_SECRET_KEY environment variable!');
+        connectionStatus = "MISSING_SUPABASE_KEY";
+        return;
+    }
+
+    const { state, saveCreds } = await useSupabaseAuthState();
     const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
         version,
         logger: pino({ level: 'silent' }),
         auth: state,
-        printQRInTerminal: false
+        printQRInTerminal: false,
+        syncFullHistory: false,
+        markOnlineOnConnect: false
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -173,28 +243,24 @@ async function connectToWhatsApp() {
         }
 
         if (connection === 'close') {
-            const shouldReconnect = (lastDisconnect?.error)?.output?.statusCode !== DisconnectReason.loggedOut;
+            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             connectionStatus = "DISCONNECTED";
             latestQr = null;
             if (!shouldReconnect) {
-                fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-                await backupSessionToCpanel(true);
-                setTimeout(connectToWhatsApp, 3000);
+                await clearSupabaseAuthState();
+                scheduleReconnect(3000);
             } else {
-                setTimeout(connectToWhatsApp, 5000);
+                scheduleReconnect(5000);
             }
         } else if (connection === 'open') {
             connectionStatus = "CONNECTED";
             latestQr = null;
-            console.log("WhatsApp online.");
-            scheduleSessionBackup();
+            console.log("WhatsApp online (Supabase auth state).");
         }
     });
 
-    sock.ev.on('creds.update', async () => {
-        await saveCreds();
-        scheduleSessionBackup();
-    });
+    sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('contacts.upsert', saveContacts);
     sock.ev.on('contacts.update', saveContacts);
@@ -261,6 +327,8 @@ app.get('/debug', (req, res) => {
     if (req.headers['x-api-key'] !== API_KEY) return res.status(401).json({ error: "Unauthorized" });
     res.json({
         status: connectionStatus,
+        authBackend: "supabase",
+        supabaseConfigured: Boolean(SUPABASE_SECRET_KEY),
         lidToPnCount: lidToPn.size,
         jidToNameCount: jidToName.size,
         lidToPnSample: Array.from(lidToPn.entries()).slice(0, 10),
@@ -280,7 +348,7 @@ app.get('/', (req, res) => {
             .status { font-weight: bold; padding: 0.5rem 1rem; border-radius: 20px; display: inline-block; margin-bottom: 1rem; }
             .CONNECTED { background: #16a34a; }
             .WAITING_QR { background: #ca8a04; }
-            .DISCONNECTED { background: #dc2626; }
+            .DISCONNECTED, .MISSING_SUPABASE_KEY { background: #dc2626; }
             img { border: 8px solid #fff; border-radius: 8px; margin-top: 1rem; }
         </style>
     </head>
@@ -292,7 +360,9 @@ app.get('/', (req, res) => {
                 <p>Scan with WhatsApp (Settings -> Linked Devices):</p>
                 <img src="${latestQr}" alt="Scan QR" />
             ` : connectionStatus === 'CONNECTED' ? `
-                <p style="color: #4ade80;">&#10004; Gateway is active and connected!</p>
+                <p style="color: #4ade80;">&#10004; Gateway is active and connected (Supabase Auth)!</p>
+            ` : connectionStatus === 'MISSING_SUPABASE_KEY' ? `
+                <p style="color: #f87171;">Add SUPABASE_SECRET_KEY in Render Environment Variables.</p>
             ` : `
                 <p>Initializing... auto-refreshing.</p>
             `}
