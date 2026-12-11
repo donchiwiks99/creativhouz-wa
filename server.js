@@ -20,6 +20,12 @@ let backupTimer = null;
 
 const lidToPn = new Map();
 const jidToName = new Map();
+const recentEvents = [];
+
+function recordDebugEvent(evt) {
+    recentEvents.unshift({ at: new Date().toISOString(), ...evt });
+    if (recentEvents.length > 10) recentEvents.pop();
+}
 
 async function restoreSessionFromCpanel() {
     try {
@@ -107,8 +113,22 @@ function saveContacts(contacts = []) {
     }
 }
 
+function unwrapMessage(rawMsg) {
+    let m = rawMsg || {};
+    for (let i = 0; i < 4; i++) {
+        if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+        else if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
+        else if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+        else if (m.viewOnceMessageV2Extension?.message) m = m.viewOnceMessageV2Extension.message;
+        else if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
+        else if (m.editedMessage?.message?.protocolMessage?.editedMessage) m = m.editedMessage.message.protocolMessage.editedMessage;
+        else break;
+    }
+    return m;
+}
+
 function extractMessageText(msg) {
-    const m = msg.message || {};
+    const m = unwrapMessage(msg.message);
     return (
         m.conversation ||
         m.extendedTextMessage?.text ||
@@ -183,14 +203,21 @@ async function connectToWhatsApp() {
     });
 
     sock.ev.on('messages.upsert', async (m) => {
-        if (m.type !== 'notify') return;
-        for (const msg of m.messages) {
+        for (const msg of (m.messages || [])) {
             if (!msg.message) continue;
             const rawFrom = msg.key?.remoteJid || "";
             if (!rawFrom || rawFrom === 'status@broadcast' || rawFrom.includes('@newsletter')) continue;
 
+            if (m.type !== 'notify') {
+                recordDebugEvent({ type: m.type, skipped: 'non_notify', from: rawFrom });
+                continue;
+            }
+
             const text = extractMessageText(msg).trim();
-            if (!text) continue;
+            if (!text) {
+                recordDebugEvent({ type: m.type, skipped: 'empty_text', from: rawFrom, keys: Object.keys(msg.message || {}) });
+                continue;
+            }
 
             const altJid = msg.key?.senderPn || msg.key?.recipientPn || msg.key?.remoteJidAlt || "";
             const from = await resolveFromJid(rawFrom, altJid);
@@ -206,7 +233,7 @@ async function connectToWhatsApp() {
             }
 
             try {
-                await fetch(WEBHOOK_URL, {
+                const whRes = await fetch(WEBHOOK_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -222,7 +249,10 @@ async function connectToWhatsApp() {
                         }
                     })
                 });
-            } catch (err) {}
+                recordDebugEvent({ type: m.type, from, fromMe, whStatus: whRes.status });
+            } catch (err) {
+                recordDebugEvent({ type: m.type, from, fromMe, whError: err.message });
+            }
         }
     });
 }
@@ -233,7 +263,8 @@ app.get('/debug', (req, res) => {
         status: connectionStatus,
         lidToPnCount: lidToPn.size,
         jidToNameCount: jidToName.size,
-        lidToPnSample: Array.from(lidToPn.entries()).slice(0, 10)
+        lidToPnSample: Array.from(lidToPn.entries()).slice(0, 10),
+        recentEvents
     });
 });
 
