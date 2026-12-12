@@ -4,6 +4,7 @@ const {
     fetchLatestBaileysVersion,
     initAuthCreds,
     makeCacheableSignalKeyStore,
+    isJidBroadcast,
     BufferJSON,
     proto
 } = require('@whiskeysockets/baileys');
@@ -291,9 +292,33 @@ async function connectToWhatsApp() {
             auth: state,
             printQRInTerminal: false,
             syncFullHistory: false,
-            markOnlineOnConnect: false
+            markOnlineOnConnect: false,
+            shouldIgnoreJid: (jid) => isJidBroadcast(jid) || jid === 'status@broadcast' || jid.endsWith('@newsletter')
         });
         sock = currentSock;
+
+        // Acknowledge WhatsApp top-level <status> stanzas so the server never stalls
+        // the incoming message queue or drops the stream every 50 min with statusCode 500.
+        currentSock.ws.on('CB:status', async (node) => {
+            if (sock !== currentSock) return;
+            try {
+                const a = node?.attrs || {};
+                if (a.id && a.from) {
+                    const ackAttrs = {
+                        to: a.from,
+                        id: a.id,
+                        class: node.tag || 'status'
+                    };
+                    if (a.participant) ackAttrs.participant = a.participant;
+                    if (a.recipient) ackAttrs.recipient = a.recipient;
+                    if (a.type && a.type !== 'message') ackAttrs.type = a.type;
+                    await currentSock.sendNode({ tag: 'ack', attrs: ackAttrs });
+                    recordDebugEvent({ type: 'status_stanza_acked', id: a.id, from: a.from });
+                }
+            } catch (err) {
+                console.error('CB:status ack error:', err?.message || err);
+            }
+        });
 
         currentSock.ev.on('connection.update', async (update) => {
             if (sock !== currentSock) return;
