@@ -1,5 +1,4 @@
-const {
-    default: makeWASocket,
+import makeWASocket, {
     DisconnectReason,
     fetchLatestBaileysVersion,
     initAuthCreds,
@@ -7,10 +6,10 @@ const {
     isJidBroadcast,
     BufferJSON,
     proto
-} = require('@whiskeysockets/baileys');
-const pino = require('pino');
-const express = require('express');
-const QRCode = require('qrcode');
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import express from 'express';
+import QRCode from 'qrcode';
 
 // Prevent transient WhatsApp/network blips from crashing Render with Exit status 1
 process.on('unhandledRejection', (err) => {
